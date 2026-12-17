@@ -1,0 +1,20 @@
+{
+  "name": "frame-viewer",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "db:schema": "psql \"$DATABASE_URL\" -f schema.sql"
+  },
+  "dependencies": {
+    "busboy": "^1.6.0",
+    "pg": "^8.12.0"
+  },
+  "devDependencies": {
+    "@types/busboy": "^1.5.4",
+    "@types/node": "^22.7.5",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.6.3"
+  }
+}

@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: frame-viewer
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm install && npm run build
+    startCommand: node dist/index.js
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: INGEST_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: frame-viewer-db
+          property: connectionString
+
+databases:
+  - name: frame-viewer-db
+    plan: free
+    databaseName: frames
+    user: frames
