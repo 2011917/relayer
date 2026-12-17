@@ -1,9 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { promises as fs } from 'node:fs';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import busboy from 'busboy';
-import pg from 'pg';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const DATA_DIR = path.resolve(process.env.DATA_DIR ?? 'data');
@@ -13,27 +12,9 @@ const TMP = path.join(DATA_DIR, 'tmp');
 const MAX_BYTES = 8 * 1024 * 1024;
 const WINDOW_MS = 60_000;
 const CODE_RE = /^[a-z]{6}$/;
-
-pg.types.setTypeParser(20, (v) => Number(v));
-
-const connectionString = process.env.DATABASE_URL ?? '';
-const pool = new pg.Pool({
-  connectionString,
-  ssl: /localhost|127\.0\.0\.1/.test(connectionString) ? undefined : { rejectUnauthorized: false },
-  max: 5,
-});
+const FILE_RE = /^(\d{1,2})\.jpg$/;
 
 /* ---------- helpers ---------- */
-
-function keyOk(req: IncomingMessage): boolean {
-  const want = process.env.INGEST_KEY ?? '';
-  if (!want) return false;
-  const raw = req.headers['x-key'];
-  const got = Array.isArray(raw) ? raw[0] ?? '' : raw ?? '';
-  const a = Buffer.from(got);
-  const b = Buffer.from(want);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
 
 function noContent(res: ServerResponse): void {
   res.writeHead(204);
@@ -67,20 +48,6 @@ function methodNotAllowed(res: ServerResponse, allow: string): void {
 
 /* ---------- ingest ---------- */
 
-async function upsert(code: string, monitor: number, bytes: number, ts: number): Promise<void> {
-  try {
-    await pool.query(
-      `INSERT INTO monitors (code, monitor, first_seen, last_seen, bytes)
-       VALUES ($1, $2, $3, $3, $4)
-       ON CONFLICT (code, monitor)
-       DO UPDATE SET last_seen = EXCLUDED.last_seen, bytes = EXCLUDED.bytes`,
-      [code, monitor, ts, bytes],
-    );
-  } catch (err) {
-    console.error('upsert failed', err);
-  }
-}
-
 async function handleIngest(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const reply = (status: number) => {
     if (res.headersSent) return;
@@ -89,11 +56,8 @@ async function handleIngest(req: IncomingMessage, res: ServerResponse): Promise<
   };
 
   try {
-    if (!keyOk(req)) return reply(401);
-
     const chunks: Buffer[] = [];
     const fields: Record<string, string> = {};
-    let size = 0;
     let mime = '';
     let hasFile = false;
     let bad = false;
@@ -116,7 +80,6 @@ async function handleIngest(req: IncomingMessage, res: ServerResponse): Promise<
       mime = info.mimeType ?? '';
       stream.on('data', (chunk: Buffer) => {
         chunks.push(chunk);
-        size += chunk.length;
       });
       stream.on('limit', () => {
         bad = true;
@@ -140,21 +103,17 @@ async function handleIngest(req: IncomingMessage, res: ServerResponse): Promise<
           const body = Buffer.concat(chunks);
           if (body.length < 1 || body.length > MAX_BYTES) return reply(400);
 
-          const ts = Date.now();
           const dir = path.join(FRAMES, code);
-          const target = path.join(dir, `${monitor}.jpg`);
-
           try {
             await fs.mkdir(dir, { recursive: true });
             const staged = path.join(TMP, `${randomBytes(8).toString('hex')}.jpg`);
             await fs.writeFile(staged, body);
-            await fs.rename(staged, target);
+            await fs.rename(staged, path.join(dir, `${monitor}.jpg`));
           } catch (err) {
-            console.error('disk write failed', err);
+            console.error('write failed', err);
           }
 
           reply(204);
-          void upsert(code, monitor, body.length, ts);
         } catch {
           reply(204);
         }
@@ -170,25 +129,57 @@ async function handleIngest(req: IncomingMessage, res: ServerResponse): Promise<
 /* ---------- reads ---------- */
 
 async function handleState(res: ServerResponse): Promise<void> {
+  const now = Date.now();
+  const out: Array<{ code: string; monitor: number; last_seen: number; bytes: number }> = [];
+
+  let codes: string[] = [];
   try {
-    const result = await pool.query(
-      `SELECT code, monitor, last_seen, bytes
-         FROM monitors
-        WHERE last_seen > $1
-        ORDER BY last_seen DESC`,
-      [Date.now() - WINDOW_MS],
-    );
-    sendJson(res, 200, result.rows);
-  } catch (err) {
-    console.error('state failed', err);
-    sendJson(res, 200, []);
+    codes = await fs.readdir(FRAMES);
+  } catch {
+    codes = [];
   }
+
+  for (const code of codes) {
+    if (!CODE_RE.test(code)) continue;
+
+    let files: string[] = [];
+    try {
+      files = await fs.readdir(path.join(FRAMES, code));
+    } catch {
+      continue;
+    }
+
+    for (const file of files) {
+      const match = FILE_RE.exec(file);
+      if (!match) continue;
+
+      const monitor = Number(match[1]);
+      if (monitor < 1 || monitor > 16) continue;
+
+      const full = path.join(FRAMES, code, file);
+      let stat;
+      try {
+        stat = await fs.stat(full);
+      } catch {
+        continue;
+      }
+
+      if (now - stat.mtimeMs > WINDOW_MS) {
+        void fs.rm(full, { force: true }).catch(() => {});
+        continue;
+      }
+
+      out.push({ code, monitor, last_seen: Math.round(stat.mtimeMs), bytes: stat.size });
+    }
+  }
+
+  out.sort((a, b) => b.last_seen - a.last_seen);
+  sendJson(res, 200, out);
 }
 
 async function handleFrame(req: IncomingMessage, res: ServerResponse, match: RegExpExecArray): Promise<void> {
-  const file = path.join(FRAMES, match[1], `${match[2]}.jpg`);
   try {
-    const buf = await fs.readFile(file);
+    const buf = await fs.readFile(path.join(FRAMES, match[1], `${match[2]}.jpg`));
     res.writeHead(200, {
       'content-type': 'image/jpeg',
       'cache-control': 'no-store',
@@ -202,16 +193,7 @@ async function handleFrame(req: IncomingMessage, res: ServerResponse, match: Reg
 
 /* ---------- delete ---------- */
 
-async function handleDelete(req: IncomingMessage, res: ServerResponse, code: string, monitor: number): Promise<void> {
-  if (!keyOk(req)) return sendText(res, 401, 'unauthorized');
-
-  try {
-    await pool.query('DELETE FROM monitors WHERE code = $1 AND monitor = $2', [code, monitor]);
-  } catch (err) {
-    console.error('delete row failed', err);
-    return sendText(res, 500, 'delete failed');
-  }
-
+async function handleDelete(res: ServerResponse, code: string, monitor: number): Promise<void> {
   await fs.rm(path.join(FRAMES, code, `${monitor}.jpg`), { force: true });
   sendJson(res, 200, { deleted: true, code, monitor });
 }
@@ -342,7 +324,7 @@ const PAGE = `<!doctype html>
     return tile;
   }
 
-  // Keep the old frame on screen until the new one has decoded.
+  // Hold the old frame until the new one has decoded, so nothing flickers.
   function setFrame(tile, url) {
     if (tile.url === url || tile.pending === url) return;
     tile.pending = url;
@@ -401,10 +383,9 @@ const PAGE = `<!doctype html>
       }
     });
 
-    var ordered = Array.from(tiles.entries()).sort(function (a, b) {
-      return b[1].lastSeen - a[1].lastSeen;
-    });
-    ordered.forEach(function (pair) { grid.appendChild(pair[1].el); });
+    Array.from(tiles.entries())
+      .sort(function (a, b) { return b[1].lastSeen - a[1].lastSeen; })
+      .forEach(function (pair) { grid.appendChild(pair[1].el); });
 
     tick();
   }
@@ -419,7 +400,7 @@ const PAGE = `<!doctype html>
       }
       if (res.ok) render(await res.json());
     } catch (err) {
-      // network blip: keep the current tiles, the counters keep climbing
+      // network blip: keep the tiles, counters keep climbing
     }
     timer = setTimeout(poll, 1000);
   }
@@ -470,7 +451,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   const deleteMatch = /^\/api\/monitor\/([a-z]{6})\/(\d{1,2})$/.exec(pathname);
   if (deleteMatch) {
-    if (method === 'DELETE') return handleDelete(req, res, deleteMatch[1], Number(deleteMatch[2]));
+    if (method === 'DELETE') return handleDelete(res, deleteMatch[1], Number(deleteMatch[2]));
     return methodNotAllowed(res, 'DELETE');
   }
 
@@ -490,7 +471,6 @@ const server = createServer((req, res) => {
 async function main(): Promise<void> {
   await fs.mkdir(FRAMES, { recursive: true });
   await fs.mkdir(TMP, { recursive: true });
-
   server.listen(PORT, '0.0.0.0', () => {
     console.log('listening on ' + PORT);
   });
@@ -498,9 +478,7 @@ async function main(): Promise<void> {
 
 function shutdown(signal: string): void {
   console.log('shutting down: ' + signal);
-  server.close(() => {
-    void pool.end().finally(() => process.exit(0));
-  });
+  server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 8000).unref();
 }
 
